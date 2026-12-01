@@ -138,6 +138,26 @@ func TestUrgentReviewButton_FailureTellsTheClickerAndKeepsTaskWaiting(t *testing
 	assert.Equal(t, "waiting_business_hours", task.Status)
 }
 
+// Another activation can hold the task when the button is pressed, fail to notify and
+// put the task back to waiting. Nobody was mentioned then, so the clicker must not be
+// told that reviewers were already mentioned.
+func TestUrgentReviewButton_TaskPutBackToWaitingSaysTheRequestFailed(t *testing.T) {
+	db := setupTestDB(t)
+	createUrgentReviewFixture(t, db, "waiting_business_hours")
+	calls := startFakeSlack(t)
+
+	var heldByAnotherActivation models.ReviewTask
+	require.NoError(t, db.First(&heldByAnotherActivation, "id = ?", "task-urgent").Error)
+	heldByAnotherActivation.Status = "in_review"
+
+	handleUrgentReview(db, heldByAnotherActivation, "UCLICKER")
+
+	call := nextSlackCall(t, calls)
+	assert.Equal(t, "/chat.postEphemeral", call.Path)
+	assert.Equal(t, "急ぎのレビュー依頼を送れませんでした。時間をおいてもう一度お試しください。", call.Body["text"])
+	requireNoSlackCall(t, calls)
+}
+
 func TestUrgentReviewButton_SecondPressDoesNotMentionAgain(t *testing.T) {
 	db := setupTestDB(t)
 	router := setupActionRouter(db)

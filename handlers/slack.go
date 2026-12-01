@@ -3,7 +3,6 @@ package handlers
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -368,39 +367,6 @@ func HandleSlackAction(db *gorm.DB) gin.HandlerFunc {
 			c.Status(http.StatusOK)
 			return
 		}
-	}
-}
-
-// handleUrgentReview runs the urgent review button and, when nobody was mentioned by
-// this press, tells the user who pressed it why.
-func handleUrgentReview(db *gorm.DB, task models.ReviewTask, userID string) {
-	err := services.ActivateWaitingTaskUrgently(db, task, userID)
-	if err == nil {
-		log.Printf("urgent review requested: task=%s, user=%s", task.ID, userID)
-		return
-	}
-
-	messageKey := "notify.urgent_review_failed"
-	if errors.Is(err, services.ErrTaskNotWaiting) {
-		// The task may have left waiting_business_hours after it was read, so the
-		// current status decides the message.
-		var current models.ReviewTask
-		if rerr := db.Where("id = ?", task.ID).First(&current).Error; rerr == nil {
-			task.Status = current.Status
-		} else {
-			log.Printf("urgent review task reload error (task: %s): %v", task.ID, rerr)
-		}
-		log.Printf("urgent review ignored: task=%s, user=%s, status=%s", task.ID, userID, task.Status)
-		messageKey = "notify.urgent_review_already_sent"
-		if slices.Contains([]string{"done", "completed", "archived"}, task.Status) {
-			messageKey = "notify.urgent_review_already_closed"
-		}
-	} else {
-		log.Printf("urgent review activation failed (task: %s, user: %s): %v", task.ID, userID, err)
-	}
-
-	if perr := services.PostEphemeral(task.SlackChannel, userID, i18n.L(task.Language)(messageKey)); perr != nil {
-		log.Printf("urgent review ephemeral error (task: %s): %v", task.ID, perr)
 	}
 }
 
