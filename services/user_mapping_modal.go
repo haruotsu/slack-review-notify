@@ -113,13 +113,17 @@ func BuildUserMappingModalView(in UserMappingModalInputs) map[string]any {
 				b.WriteString("\n")
 			}
 		}
-		blocks = append(blocks, map[string]any{
-			"type": "section",
-			"text": map[string]any{
-				"type": "mrkdwn",
-				"text": b.String(),
-			},
-		})
+		// Slack rejects the whole views.open when one section exceeds its text
+		// limit, so a long list would make the modal impossible to open.
+		for _, chunk := range SplitTextForSections(strings.TrimRight(b.String(), "\n"), SlackSectionTextLimit) {
+			blocks = append(blocks, map[string]any{
+				"type": "section",
+				"text": map[string]any{
+					"type": "mrkdwn",
+					"text": chunk,
+				},
+			})
+		}
 		blocks = append(blocks, map[string]any{"type": "divider"})
 	}
 

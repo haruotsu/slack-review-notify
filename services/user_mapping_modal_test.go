@@ -2,9 +2,11 @@ package services
 
 import (
 	"encoding/json"
+	"fmt"
 	"slack-review-notify/models"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -50,6 +52,36 @@ func TestBuildUserMappingModalView_RendersExistingMappings(t *testing.T) {
 	assert.Contains(t, string(body), "octocat")
 	assert.Contains(t, string(body), "legacy-plain")
 	assert.Contains(t, string(body), "U01ABCDE234")
+}
+
+func TestBuildUserMappingModalView_ManyMappingsFitSectionTextLimit(t *testing.T) {
+	var mappings []models.UserMapping
+	for i := 0; i < 200; i++ {
+		mappings = append(mappings, models.UserMapping{
+			GithubUsername: fmt.Sprintf("github-user-%03d", i),
+			SlackUserID:    fmt.Sprintf("U%010d", i),
+		})
+	}
+
+	view := BuildUserMappingModalView(UserMappingModalInputs{
+		ChannelID: "C12345",
+		UserID:    "U99999",
+		Lang:      "ja",
+		Mappings:  mappings,
+	})
+
+	var allText strings.Builder
+	for _, block := range view["blocks"].([]map[string]any) {
+		if block["type"] != "section" {
+			continue
+		}
+		text := block["text"].(map[string]any)["text"].(string)
+		assert.LessOrEqual(t, utf8.RuneCountInString(text), SlackSectionTextLimit)
+		allText.WriteString(text)
+	}
+	for _, m := range mappings {
+		assert.Contains(t, allText.String(), m.GithubUsername)
+	}
 }
 
 func TestBuildUserMappingModalView_PrivateMetadata(t *testing.T) {
