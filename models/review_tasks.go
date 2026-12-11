@@ -27,6 +27,7 @@ type ReviewTask struct {
 	PendingReReviewSender   string // Slack mention string of the re-review requester (e.g., "<@U123>" or "username")
 	PendingReReviewReviewer string // Slack mention string of the reviewer to be notified (e.g., "<@U456>" or "username")
 	Language                string // Language for messages (copied from ChannelConfig)
+	ReadyForReviewAt        *time.Time // When the PR was last marked ready for review (draft → open). Review requests GitHub adds automatically at that moment are not re-review requests
 	CreatedAt           time.Time
 	UpdatedAt           time.Time
 	DeletedAt           gorm.DeletedAt `gorm:"index"`

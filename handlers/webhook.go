@@ -52,6 +52,8 @@ func HandleGitHubWebhook(db *gorm.DB) gin.HandlerFunc {
 					}
 				case "closed":
 					handleClosedEvent(c, db, e)
+				case "ready_for_review":
+					handleReadyForReviewEvent(db, e)
 				case "review_requested":
 					handleReviewRequestedEvent(c, db, e)
 				}
@@ -448,6 +450,42 @@ func handleClosedEvent(c *gin.Context, db *gorm.DB, e *github.PullRequestEvent) 
 	}
 }
 
+// readyForReviewAutoRequestWindow is how long after a PR is marked ready for review
+// review_requested events are treated as automatic requests by GitHub (e.g. CODEOWNERS).
+// GitHub sends them about a second after ready_for_review. Kept short so that a re-review
+// request made by hand right after marking the PR ready is still announced.
+const readyForReviewAutoRequestWindow = 15 * time.Second
+
+// isAutoRequestOnReadyForReview reports whether a review request received at now
+// was added automatically when the PR was marked ready for review at readyAt.
+func isAutoRequestOnReadyForReview(readyAt *time.Time, now time.Time) bool {
+	if readyAt == nil {
+		return false
+	}
+	elapsed := now.Sub(*readyAt)
+	return elapsed >= 0 && elapsed <= readyForReviewAutoRequestWindow
+}
+
+// handleReadyForReviewEvent records when a draft PR is marked ready for review, so that
+// the review requests GitHub adds at that moment are not announced as re-review requests
+func handleReadyForReviewEvent(db *gorm.DB, e *github.PullRequestEvent) {
+	pr := e.PullRequest
+	repo := e.Repo
+	repoFullName := fmt.Sprintf("%s/%s", repo.GetOwner().GetLogin(), repo.GetName())
+
+	now := time.Now()
+	result := db.Model(&models.ReviewTask{}).
+		Where("repo = ? AND pr_number = ? AND status IN ?",
+			repoFullName, pr.GetNumber(), []string{"completed", "in_review", "pending", "snoozed", "waiting_business_hours"}).
+		// UpdateColumn: updated_at is used as the last reminder time and as a CAS token, so leave it as is
+		UpdateColumn("ready_for_review_at", now)
+	if result.Error != nil {
+		log.Printf("failed to record ready_for_review: repo=%s, pr=%d, err=%v", repoFullName, pr.GetNumber(), result.Error)
+		return
+	}
+	log.Printf("recorded ready_for_review: repo=%s, pr=%d, tasks=%d", repoFullName, pr.GetNumber(), result.RowsAffected)
+}
+
 // handleReviewRequestedEvent handles the event when GitHub's re-request review button is pressed
 func handleReviewRequestedEvent(c *gin.Context, db *gorm.DB, e *github.PullRequestEvent) {
 	pr := e.PullRequest
@@ -533,6 +571,14 @@ func handleReviewRequestedEvent(c *gin.Context, db *gorm.DB, e *github.PullReque
 		if senderMention == reviewerMention {
 			log.Printf("skip re-review notification: sender and reviewer are the same (%s): task=%s",
 				senderMention, latestTask.ID)
+			continue
+		}
+
+		// draft → open にした直後に GitHub が自動で付けるレビュー依頼（CODEOWNERS など）は
+		// 再レビュー依頼ではないため通知しない
+		if isAutoRequestOnReadyForReview(latestTask.ReadyForReviewAt, time.Now()) {
+			log.Printf("skip re-review notification: review requested automatically on ready_for_review: task=%s, reviewer=%s",
+				latestTask.ID, reviewerLogin)
 			continue
 		}
 

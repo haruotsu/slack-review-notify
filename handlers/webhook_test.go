@@ -2201,3 +2201,186 @@ func TestHandleReviewRequestedEvent_SkipsWhenSenderEqualsReviewer(t *testing.T) 
 	assert.False(t, updatedTask.PendingReReviewNotify, "Should not defer when sender equals reviewer")
 	assert.False(t, gock.IsDone(), "No re-review notification should be sent when sender equals reviewer")
 }
+
+func TestIsAutoRequestOnReadyForReview(t *testing.T) {
+	readyAt := time.Date(2026, 12, 11, 14, 13, 32, 0, time.UTC)
+
+	tests := []struct {
+		name    string
+		readyAt *time.Time
+		now     time.Time
+		want    bool
+	}{
+		{"never marked ready", nil, readyAt, false},
+		{"1 second after ready", &readyAt, readyAt.Add(1 * time.Second), true},
+		{"exactly at the window end", &readyAt, readyAt.Add(15 * time.Second), true},
+		{"after the window", &readyAt, readyAt.Add(16 * time.Second), false},
+		{"before ready", &readyAt, readyAt.Add(-1 * time.Second), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isAutoRequestOnReadyForReview(tt.readyAt, tt.now))
+		})
+	}
+}
+
+func postPullRequestWebhook(t *testing.T, router *gin.Engine, payload string) {
+	t.Helper()
+	req, _ := http.NewRequest("POST", "/webhook", strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-GitHub-Event", "pull_request")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	assert.Equal(t, http.StatusOK, w.Code)
+}
+
+func TestHandleReviewRequestedEvent_SkipsRequestsAddedOnReadyForReview(t *testing.T) {
+	db := setupTestDB(t)
+	gin.SetMode(gin.TestMode)
+	services.IsTestMode = true
+
+	// If this mock stays unconsumed, no re-review notification was posted
+	defer gock.Off()
+	gock.New("https://slack.com").
+		Post("/api/chat.postMessage").
+		Reply(200).
+		JSON(map[string]interface{}{"ok": true})
+
+	// The label was added while the PR was a draft
+	task := models.ReviewTask{
+		ID:           "ready-for-review-task",
+		PRURL:        "https://github.com/owner/repo/pull/700",
+		Repo:         "owner/repo",
+		PRNumber:     700,
+		Title:        "Test PR",
+		SlackTS:      "1234.7000",
+		SlackChannel: "C_NO_CONFIG",
+		Status:       "in_review",
+		LabelName:    "needs-review",
+		CreatedAt:    time.Now(),
+		UpdatedAt:    time.Now(),
+	}
+	db.Create(&task)
+
+	router := gin.Default()
+	router.POST("/webhook", HandleGitHubWebhook(db))
+
+	// draft → open, then GitHub requests reviews from code owners on behalf of the author
+	postPullRequestWebhook(t, router, `{
+		"action": "ready_for_review",
+		"pull_request": {"number": 700, "html_url": "https://github.com/owner/repo/pull/700"},
+		"repository": {"full_name": "owner/repo", "owner": {"login": "owner"}, "name": "repo"},
+		"sender": {"login": "author"}
+	}`)
+	postPullRequestWebhook(t, router, `{
+		"action": "review_requested",
+		"pull_request": {"number": 700, "html_url": "https://github.com/owner/repo/pull/700"},
+		"repository": {"full_name": "owner/repo", "owner": {"login": "owner"}, "name": "repo"},
+		"sender": {"login": "author"},
+		"requested_reviewer": {"login": "codeowner1"}
+	}`)
+
+	var updatedTask models.ReviewTask
+	db.Where("id = ?", "ready-for-review-task").First(&updatedTask)
+	assert.NotNil(t, updatedTask.ReadyForReviewAt)
+	assert.False(t, updatedTask.PendingReReviewNotify)
+	assert.False(t, gock.IsDone(), "Review requests added on ready_for_review should not be announced as re-review requests")
+}
+
+func TestHandleReviewRequestedEvent_NotifiesRequestLongAfterReadyForReview(t *testing.T) {
+	db := setupTestDB(t)
+	gin.SetMode(gin.TestMode)
+	services.IsTestMode = true
+
+	defer gock.Off()
+	gock.New("https://slack.com").
+		Post("/api/chat.postMessage").
+		Reply(200).
+		JSON(map[string]interface{}{"ok": true})
+
+	readyAt := time.Now().Add(-1 * time.Hour)
+	task := models.ReviewTask{
+		ID:               "ready-long-ago-task",
+		PRURL:            "https://github.com/owner/repo/pull/701",
+		Repo:             "owner/repo",
+		PRNumber:         701,
+		Title:            "Test PR",
+		SlackTS:          "1234.7010",
+		SlackChannel:     "C_NO_CONFIG",
+		Status:           "in_review",
+		LabelName:        "needs-review",
+		ReadyForReviewAt: &readyAt,
+		CreatedAt:        time.Now(),
+		UpdatedAt:        time.Now(),
+	}
+	db.Create(&task)
+
+	router := gin.Default()
+	router.POST("/webhook", HandleGitHubWebhook(db))
+
+	postPullRequestWebhook(t, router, `{
+		"action": "review_requested",
+		"pull_request": {"number": 701, "html_url": "https://github.com/owner/repo/pull/701"},
+		"repository": {"full_name": "owner/repo", "owner": {"login": "owner"}, "name": "repo"},
+		"sender": {"login": "author"},
+		"requested_reviewer": {"login": "reviewer1"}
+	}`)
+
+	assert.True(t, gock.IsDone(), "A re-review request made by hand should still be announced")
+}
+
+func TestHandleReviewRequestedEvent_ReadyForReviewRevertsCompletedTaskWithoutNotification(t *testing.T) {
+	db := setupTestDB(t)
+	gin.SetMode(gin.TestMode)
+	services.IsTestMode = true
+
+	defer gock.Off()
+	gock.New("https://slack.com").
+		Post("/api/chat.postMessage").
+		Reply(200).
+		JSON(map[string]interface{}{"ok": true})
+
+	// The task was completed by a comment while the PR was a draft
+	updatedAt := time.Now().Add(-30 * time.Minute)
+	task := models.ReviewTask{
+		ID:           "ready-for-review-completed-task",
+		PRURL:        "https://github.com/owner/repo/pull/702",
+		Repo:         "owner/repo",
+		PRNumber:     702,
+		Title:        "Test PR",
+		SlackTS:      "1234.7020",
+		SlackChannel: "C_NO_CONFIG",
+		Status:       "completed",
+		LabelName:    "needs-review",
+		CreatedAt:    updatedAt,
+		UpdatedAt:    updatedAt,
+	}
+	db.Create(&task)
+
+	router := gin.Default()
+	router.POST("/webhook", HandleGitHubWebhook(db))
+
+	postPullRequestWebhook(t, router, `{
+		"action": "ready_for_review",
+		"pull_request": {"number": 702, "html_url": "https://github.com/owner/repo/pull/702"},
+		"repository": {"full_name": "owner/repo", "owner": {"login": "owner"}, "name": "repo"},
+		"sender": {"login": "author"}
+	}`)
+
+	var readyTask models.ReviewTask
+	db.Where("id = ?", "ready-for-review-completed-task").First(&readyTask)
+	assert.WithinDuration(t, updatedAt, readyTask.UpdatedAt, time.Second, "Recording ready_for_review should not touch updated_at")
+
+	postPullRequestWebhook(t, router, `{
+		"action": "review_requested",
+		"pull_request": {"number": 702, "html_url": "https://github.com/owner/repo/pull/702"},
+		"repository": {"full_name": "owner/repo", "owner": {"login": "owner"}, "name": "repo"},
+		"sender": {"login": "author"},
+		"requested_reviewer": {"login": "codeowner1"}
+	}`)
+
+	var updatedTask models.ReviewTask
+	db.Where("id = ?", "ready-for-review-completed-task").First(&updatedTask)
+	assert.Equal(t, "in_review", updatedTask.Status, "Completed task should still be reverted to in_review")
+	assert.False(t, gock.IsDone(), "Review requests added on ready_for_review should not be announced")
+}
